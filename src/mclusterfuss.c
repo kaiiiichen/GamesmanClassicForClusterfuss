@@ -29,6 +29,9 @@
  *              is removed, so exactly one group is left at the end of every turn.
  * PASSING      A player with no legal move has their turn skipped ('-').
  * OBJECT       Remove all enemy checkers from the board.
+ * MISERE       In the misere ("reverse") game, gStandardGame == FALSE, the
+ *              ending flips: the side to move that has no checkers left WINS.
+ *              Moves, board and start position are unchanged.
  *
  * This module follows GamesmanPy's games/src/games/clusterfuss.py: the same
  * variants, the same Readable and AUTOGUI strings, and the same raw position
@@ -49,6 +52,10 @@
  *            data/mclusterfuss_<option>_positions.dat.gz.
  *   MOVE     (source << 2) | direction, direction UP 0, RIGHT 1, DOWN 2, LEFT 3.
  *            A skip is cells << 2.
+ *   OPTION   1..5 are the board sizes 2x2, 2x3, 3x3, 4x4, 4x5 in the standard
+ *            game and 6..10 the same sizes in misere, matching GamesmanPy's
+ *            '<size>' and '<size>-misere' variants.  Both modes reach the same
+ *            positions, so they share one position table file.
  *
  * WEB UI (multipart moves)
  *   A capture is made in two clicks: select a checker (part-move
@@ -177,7 +184,9 @@ checkers is removed.  If you have no legal move, your turn is skipped.";
 CONST_STRING kHelpStandardObjective =
 "Remove all of your opponent's checkers from the board.";
 
-CONST_STRING kHelpReverseObjective = "";
+CONST_STRING kHelpReverseObjective =
+"Lose all of your own checkers.  If it is your turn and you have no checkers\n\
+left on the board, you win.";
 
 CONST_STRING kHelpTieOccursWhen = /* Should follow 'A Tie occurs when... */ "";
 
@@ -352,14 +361,18 @@ POSITION DoMove(POSITION position, MOVE move) {
  * @return an enum; one of (win, lose, tie, undecided). See
  * src/core/types.h for the value enum definition.
  *
- * @note The side to move loses once all of its checkers are gone.
+ * @note The side to move loses once all of its checkers are gone; in misere
+ * (gStandardGame == FALSE) it wins instead.
  */
 VALUE Primitive(POSITION position) {
     uint32_t blue, red;
     int turn;
     UnhashBoard(position, &blue, &red, &turn);
     uint32_t own = (turn == BLUE) ? blue : red;
-    return (own == 0) ? lose : undecided;
+    if (own != 0) {
+        return undecided;
+    }
+    return gStandardGame ? lose : win;
 }
 
 /**
@@ -556,17 +569,19 @@ void DebugMenu(void) {}
 /*********** BEGIN VARIANT FUNCTIONS ***********/
 
 /**
- * @return The total number of variants supported.
+ * @return The total number of variants supported: every board size in the
+ * standard game and in misere.
  */
 int NumberOfOptions(void) {
-    return NUM_VARIANTS;
+    return 2 * NUM_VARIANTS;
 }
 
 /**
- * @return The current variant ID.
+ * @return The current variant ID: 1..NUM_VARIANTS for the standard game,
+ * NUM_VARIANTS + 1..2 * NUM_VARIANTS for misere.
  */
 int getOption(void) {
-    return gVariant + 1;
+    return gVariant + 1 + (gStandardGame ? 0 : NUM_VARIANTS);
 }
 
 /**
@@ -580,8 +595,9 @@ int getOption(void) {
  * playing, so they never disagree in between.
  */
 void setOption(int option) {
-    if (option >= 1 && option <= NUM_VARIANTS) {
-        gVariant = option - 1;
+    if (option >= 1 && option <= 2 * NUM_VARIANTS) {
+        gVariant = (option - 1) % NUM_VARIANTS;
+        gStandardGame = (option <= NUM_VARIANTS);
     }
 }
 
@@ -598,13 +614,18 @@ void GameSpecificMenu(void) {
             printf("\t%d)\t%dx%d %s\n", i + 1, kVariants[i].rows, kVariants[i].cols,
                    (i == gVariant) ? "(currently selected)" : "");
         }
+        printf("\n\tm)\tToggle (M)isere.  Currently playing the %s game.\n",
+               gStandardGame ? "standard" : "misere");
         printf("\n\tb)\t(B)ack to previous menu\n");
         printf("\n\tq)\t(Q)uit\n\n");
         printf("Select an option: ");
 
         char choice = GetMyChar();
         if (choice >= '1' && choice < '1' + NUM_VARIANTS) {
-            setOption(choice - '0');
+            // Keep the current mode (standard or misere) when resizing.
+            setOption(choice - '0' + (gStandardGame ? 0 : NUM_VARIANTS));
+        } else if (choice == 'm' || choice == 'M') {
+            gStandardGame = !gStandardGame;
         } else if (choice == 'b' || choice == 'B') {
             return;
         } else if (choice == 'q' || choice == 'Q') {
@@ -1009,8 +1030,9 @@ typedef struct {
     uint64_t counts[2];
 } TableHeader;
 
+/* Named by board size only: the standard and misere games share a table. */
 static void TableFileName(char *buffer) {
-    sprintf(buffer, "./data/m%s_%d_positions.dat.gz", kDBName, getOption());
+    sprintf(buffer, "./data/m%s_%d_positions.dat.gz", kDBName, gVariant + 1);
 }
 
 static BOOLEAN LoadPositionTable(void) {
