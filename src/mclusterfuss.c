@@ -42,7 +42,7 @@
  *            Squares are named chess-style, e.g. a1 is the bottom-left square.
  *   Board    Two bitmasks, bit i set if cell i holds a Blue / a Red checker.
  *   Raw      The board as a base-3 number, cell i weighing 3^i (0 empty,
- *            1 Blue, 2 Red).  3^20 < 2^32, so it fits in a uint32_t.
+ *            1 Blue, 2 Red).  3^20 < 2^32, so up to 4x5 it fits in a uint32_t.
  *   POSITION A compact hash over the positions reachable from the start only.
  *            The full board space of 4x5 has billions of hash values but only
  *            about 18.7 million reachable positions, so InitializeGame()
@@ -50,10 +50,21 @@
  *            raw boards (Blue to move, then Red to move), and a position is its
  *            index in them.  The arrays are cached in
  *            data/mclusterfuss_<option>_positions.dat.gz.
+ *   SYMMETRY 5x5 has about 265 million reachable positions, too many for the
+ *            table above, but only about 33 million classes under the board's
+ *            8 rotations and reflections, which all keep the value and the
+ *            remoteness.  A class is named by its member with the smallest key
+ *            blue | red << cells | side << 2 * cells (side 0 Blue, 1 Red to
+ *            move), the same representative as GamesmanPy's hash_ext, and the
+ *            sorted keys of the reachable classes are the table.  A position is
+ *            class index * 8 + t, where transform t maps the board to its
+ *            representative, so positions in play are never rotated and
+ *            GetCanonicalPosition() is just class index * 8.  The start board
+ *            is symmetric, so every board of a reachable class is reachable.
  *   MOVE     (source << 2) | direction, direction UP 0, RIGHT 1, DOWN 2, LEFT 3.
  *            A skip is cells << 2.
- *   OPTION   1..5 are the board sizes 2x2, 2x3, 3x3, 4x4, 4x5 in the standard
- *            game and 6..10 the same sizes in misere, matching GamesmanPy's
+ *   OPTION   1..6 are the board sizes 2x2, 2x3, 3x3, 4x4, 4x5, 5x5 in the
+ *            standard game and 7..12 the same sizes in misere, matching GamesmanPy's
  *            '<size>' and '<size>-misere' variants.  Both modes reach the same
  *            positions, so they share one position table file.
  *
@@ -126,7 +137,7 @@ BOOLEAN kLoopy = FALSE;
  * (initialized in InitializeGame() in this file), is set to NULL,
  * then this should be set to FALSE.
  */
-BOOLEAN kSupportsSymmetries = FALSE;
+BOOLEAN kSupportsSymmetries = TRUE;  /* 5x5 only; elsewhere the identity */
 
 /**
  * @brief Useful for some solvers. Do not change this.
@@ -215,7 +226,8 @@ void SetTclCGameSpecificOptions(int theOptions[]) { (void)theOptions; }
 enum { UP, RIGHT, DOWN, LEFT };
 static const char kDirectionChars[] = "urdl";
 
-#define MAX_CELLS 20  /* the largest variant is 4x5 */
+#define MAX_CELLS 25  /* the largest variant is 5x5 */
+#define MAX_SYMMETRIES 8
 
 /* Part-moves of a two-click capture (web UI only). Full moves are below 0x100. */
 #define SELECT_PART 0x100
@@ -226,10 +238,12 @@ static const char kDirectionChars[] = "urdl";
 typedef struct {
     int rows;
     int cols;
+    BOOLEAN classes;  /* positions are symmetry classes (see SYMMETRY above) */
 } Variant;
 
 /* Variant (option) i + 1.  6x6 is too large to solve. */
-static const Variant kVariants[] = {{2, 2}, {2, 3}, {3, 3}, {4, 4}, {4, 5}};
+static const Variant kVariants[] = {
+    {2, 2, FALSE}, {2, 3, FALSE}, {3, 3, FALSE}, {4, 4, FALSE}, {4, 5, FALSE}, {5, 5, TRUE}};
 #define NUM_VARIANTS ((int) (sizeof(kVariants) / sizeof(kVariants[0])))
 #define DEFAULT_VARIANT 3  /* 4x4 */
 
@@ -240,7 +254,7 @@ static int gCells = 16;
 static uint32_t gFull;      /* every cell */
 static uint32_t gNotLeft;   /* every cell but the left column */
 static uint32_t gNotRight;  /* every cell but the right column */
-static uint32_t gPow3[MAX_CELLS + 1];
+static uint64_t gPow3[MAX_CELLS + 1];
 
 /* Compact hash: sorted raw boards of the reachable positions with Blue
    (index 0) and Red (index 1) to move.  A position is its index in
@@ -248,6 +262,15 @@ static uint32_t gPow3[MAX_CELLS + 1];
 static uint32_t *gRaw[2] = {NULL, NULL};
 static POSITION gRawCount[2] = {0, 0};
 static int gTableVariant = -1;
+
+/* Symmetry classes (5x5): the sorted keys of the reachable classes, and where
+   each transform sends each cell, as lookup tables of 8 cells at a time. */
+static BOOLEAN gUseClasses = FALSE;
+static int gNumSymmetries = 1;
+static int gInverse[MAX_SYMMETRIES];
+static uint32_t gSymmetryTable[MAX_SYMMETRIES][4][256];
+static uint64_t *gClass = NULL;
+static POSITION gClassCount = 0;
 
 static void ApplyVariant(void);
 static void BuildPositionTable(void);
@@ -264,6 +287,8 @@ static void RawToBoard(uint32_t raw, uint32_t *blue, uint32_t *red);
 static POSITION HashBoard(uint32_t blue, uint32_t red, int turn);
 static void UnhashBoard(POSITION position, uint32_t *blue, uint32_t *red, int *turn);
 static void SquareName(int cell, char *buffer);
+static uint32_t Transform(int symmetry, uint32_t cells);
+static uint64_t ClassKey(uint32_t blue, uint32_t red, int side, int *transform);
 
 /*********** END GAME-SPECIFIC DEFINITIONS ***********/
 
@@ -285,7 +310,9 @@ void InitializeGame(void) {
 
     ApplyVariant();
     BuildPositionTable();
-    gNumberOfPositions = gRawCount[0] + gRawCount[1];
+    gNumberOfPositions = gUseClasses ? gClassCount * gNumSymmetries : gRawCount[0] + gRawCount[1];
+    // Solve and store one position per class (see SYMMETRY above).
+    gSymmetries = gUseClasses;
 
     uint32_t blue, red;
     StartBoard(&blue, &red);
@@ -390,7 +417,7 @@ VALUE Primitive(POSITION position) {
  * @param position : The position to inspect.
  */
 POSITION GetCanonicalPosition(POSITION position) {
-    return position;
+    return gUseClasses ? position - position % gNumSymmetries : position;
 }
 
 /*********** END SOLVING FUNCTIONS ***********/
@@ -854,6 +881,77 @@ static void ApplyVariant(void) {
     for (int i = 1; i <= gCells; i++) {
         gPow3[i] = gPow3[i - 1] * 3;
     }
+
+    // Rotations and reflections: 4 on a rectangle, 8 on a square.
+    gUseClasses = kVariants[gVariant].classes;
+    gNumSymmetries = gUseClasses ? ((gRows == gCols) ? 8 : 4) : 1;
+    int where[MAX_SYMMETRIES][MAX_CELLS];
+    memset(gSymmetryTable, 0, sizeof(gSymmetryTable));
+    for (int symmetry = 0; symmetry < gNumSymmetries; symmetry++) {
+        for (int cell = 0; cell < gCells; cell++) {
+            int r = cell / gCols, c = cell % gCols, R = gRows - 1, C = gCols - 1, row, col;
+            switch (symmetry) {
+                case 0: row = r; col = c; break;          // identity
+                case 1: row = r; col = C - c; break;      // mirror left-right
+                case 2: row = R - r; col = c; break;      // mirror top-bottom
+                case 3: row = R - r; col = C - c; break;  // half turn
+                case 4: row = c; col = r; break;          // main diagonal (square only)
+                case 5: row = C - c; col = R - r; break;  // anti-diagonal
+                case 6: row = c; col = R - r; break;      // quarter turn
+                default: row = C - c; col = r; break;     // quarter turn back
+            }
+            where[symmetry][cell] = row * gCols + col;
+            for (int byte = 0; byte < 256; byte++) {
+                if (byte >> (cell % 8) & 1) {
+                    gSymmetryTable[symmetry][cell / 8][byte] |= 1u << where[symmetry][cell];
+                }
+            }
+        }
+    }
+    for (int symmetry = 0; symmetry < gNumSymmetries; symmetry++) {
+        for (int other = 0; other < gNumSymmetries; other++) {
+            BOOLEAN undoes = TRUE;
+            for (int cell = 0; cell < gCells; cell++) {
+                undoes = undoes && where[other][where[symmetry][cell]] == cell;
+            }
+            if (undoes) {
+                gInverse[symmetry] = other;
+            }
+        }
+    }
+}
+
+/**
+ * @brief The cells `cells` are sent to by a symmetry transform.
+ */
+static uint32_t Transform(int symmetry, uint32_t cells) {
+    return gSymmetryTable[symmetry][0][cells & 255] | gSymmetryTable[symmetry][1][cells >> 8 & 255] |
+           gSymmetryTable[symmetry][2][cells >> 16 & 255] | gSymmetryTable[symmetry][3][cells >> 24 & 255];
+}
+
+static uint64_t BoardKey(uint32_t blue, uint32_t red, int side) {
+    return (uint64_t) blue | (uint64_t) red << gCells | (uint64_t) side << (2 * gCells);
+}
+
+/**
+ * @brief The key of the board's class representative (the smallest key over
+ * every transform; see SYMMETRY above).  If `transform` is not NULL, it gets
+ * the first transform that maps the board to the representative.
+ */
+static uint64_t ClassKey(uint32_t blue, uint32_t red, int side, int *transform) {
+    uint64_t best = BoardKey(blue, red, side);
+    int bestTransform = 0;
+    for (int symmetry = 1; symmetry < gNumSymmetries; symmetry++) {
+        uint64_t key = BoardKey(Transform(symmetry, blue), Transform(symmetry, red), side);
+        if (key < best) {
+            best = key;
+            bestTransform = symmetry;
+        }
+    }
+    if (transform != NULL) {
+        *transform = bestTransform;
+    }
+    return best;
 }
 
 /**
@@ -990,6 +1088,23 @@ static void RawToBoard(uint32_t raw, uint32_t *blue, uint32_t *red) {
  */
 static POSITION HashBoard(uint32_t blue, uint32_t red, int turn) {
     int side = (turn == BLUE) ? 0 : 1;
+    if (gUseClasses) {
+        int transform;
+        uint64_t key = ClassKey(blue, red, side, &transform);
+        POSITION low = 0, high = gClassCount;
+        while (low < high) {
+            POSITION middle = low + (high - low) / 2;
+            if (gClass[middle] < key) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if (low == gClassCount || gClass[low] != key) {
+            return NULL_POSITION;
+        }
+        return low * gNumSymmetries + transform;
+    }
     uint32_t raw = BoardToRaw(blue, red);
     POSITION low = 0, high = gRawCount[side];
     while (low < high) {
@@ -1007,6 +1122,15 @@ static POSITION HashBoard(uint32_t blue, uint32_t red, int turn) {
 }
 
 static void UnhashBoard(POSITION position, uint32_t *blue, uint32_t *red, int *turn) {
+    if (gUseClasses) {
+        // The board is its class representative under the inverse transform.
+        uint64_t key = gClass[position / gNumSymmetries];
+        int inverse = gInverse[position % gNumSymmetries];
+        *blue = Transform(inverse, (uint32_t) (key & gFull));
+        *red = Transform(inverse, (uint32_t) (key >> gCells & gFull));
+        *turn = (key >> (2 * gCells)) ? RED : BLUE;
+        return;
+    }
     if (position < gRawCount[0]) {
         *turn = BLUE;
         RawToBoard(gRaw[0][position], blue, red);
@@ -1020,8 +1144,10 @@ static void SquareName(int cell, char *buffer) {
     sprintf(buffer, "%c%d", 'a' + cell % gCols, gRows - cell / gCols);
 }
 
-/* Cache file of the position table: a header, then gRaw[0] and gRaw[1]. */
+/* Cache file of the position table: a header, then gRaw[0] and gRaw[1]; or,
+   for symmetry classes, a header (counts[0] classes) and then gClass. */
 #define TABLE_MAGIC "CFPOS001"
+#define CLASS_TABLE_MAGIC "CFSYM001"
 
 typedef struct {
     char magic[8];
@@ -1045,8 +1171,17 @@ static BOOLEAN LoadPositionTable(void) {
 
     TableHeader header;
     BOOLEAN ok = gzread(file, &header, sizeof(header)) == sizeof(header) &&
-                 memcmp(header.magic, TABLE_MAGIC, sizeof(header.magic)) == 0 &&
+                 memcmp(header.magic, gUseClasses ? CLASS_TABLE_MAGIC : TABLE_MAGIC,
+                        sizeof(header.magic)) == 0 &&
                  header.rows == gRows && header.cols == gCols;
+    if (ok && gUseClasses) {
+        gClassCount = header.counts[0];
+        gClass = (uint64_t *) SafeMalloc(sizeof(uint64_t) * (gClassCount + 1));
+        size_t bytes = sizeof(uint64_t) * gClassCount;
+        ok = gzfread(gClass, 1, bytes, file) == bytes;
+        gzclose(file);
+        return ok;
+    }
     for (int side = 0; ok && side < 2; side++) {
         gRawCount[side] = header.counts[side];
         gRaw[side] = (uint32_t *) SafeMalloc(sizeof(uint32_t) * (gRawCount[side] + 1));
@@ -1068,13 +1203,17 @@ static void SavePositionTable(void) {
         return;
     }
     TableHeader header;
-    memcpy(header.magic, TABLE_MAGIC, sizeof(header.magic));
+    memcpy(header.magic, gUseClasses ? CLASS_TABLE_MAGIC : TABLE_MAGIC, sizeof(header.magic));
     header.rows = gRows;
     header.cols = gCols;
-    header.counts[0] = gRawCount[0];
-    header.counts[1] = gRawCount[1];
+    header.counts[0] = gUseClasses ? gClassCount : gRawCount[0];
+    header.counts[1] = gUseClasses ? 0 : gRawCount[1];
     BOOLEAN ok = gzwrite(file, &header, sizeof(header)) == sizeof(header);
-    for (int side = 0; ok && side < 2; side++) {
+    if (ok && gUseClasses) {
+        size_t bytes = sizeof(uint64_t) * gClassCount;
+        ok = gzfwrite(gClass, 1, bytes, file) == bytes;
+    }
+    for (int side = 0; ok && !gUseClasses && side < 2; side++) {
         size_t bytes = sizeof(uint32_t) * gRawCount[side];
         ok = gzfwrite(gRaw[side], 1, bytes, file) == bytes;
     }
@@ -1092,6 +1231,10 @@ static void FreePositionTable(void) {
         }
         gRawCount[side] = 0;
     }
+    if (gClass != NULL) {
+        SafeFreeAndSetToNull((GENERIC_PTR *) &gClass);
+    }
+    gClassCount = 0;
     gTableVariant = -1;
 }
 
@@ -1171,6 +1314,131 @@ static void EnumeratePositionTable(void) {
     }
 }
 
+/* A growable array of keys. */
+typedef struct {
+    uint64_t *keys;
+    size_t count;
+    size_t capacity;
+} KeyList;
+
+static void KeyListPush(KeyList *list, uint64_t key) {
+    if (list->count == list->capacity) {
+        list->capacity = list->capacity ? 2 * list->capacity : 1024;
+        uint64_t *bigger = (uint64_t *) SafeMalloc(sizeof(uint64_t) * list->capacity);
+        if (list->count) {
+            memcpy(bigger, list->keys, sizeof(uint64_t) * list->count);
+        }
+        if (list->keys != NULL) {
+            SafeFree(list->keys);
+        }
+        list->keys = bigger;
+    }
+    list->keys[list->count++] = key;
+}
+
+static int CompareKeys(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *) a, y = *(const uint64_t *) b;
+    return (x > y) - (x < y);
+}
+
+/* Sorts the list and drops duplicates. */
+static void KeyListSortUnique(KeyList *list) {
+    if (list->count < 2) {
+        return;
+    }
+    qsort(list->keys, list->count, sizeof(uint64_t), CompareKeys);
+    size_t kept = 1;
+    for (size_t i = 1; i < list->count; i++) {
+        if (list->keys[i] != list->keys[kept - 1]) {
+            list->keys[kept++] = list->keys[i];
+        }
+    }
+    list->count = kept;
+}
+
+static BOOLEAN KeyListContains(const KeyList *sorted, uint64_t key) {
+    return sorted->count > 0 &&
+           bsearch(&key, sorted->keys, sorted->count, sizeof(uint64_t), CompareKeys) != NULL;
+}
+
+static int KeyCheckers(uint64_t key) {
+    return __builtin_popcountll(key & ((1ULL << (2 * gCells)) - 1));
+}
+
+/* Adds the class keys of a class's children: captures to lower[checkers],
+   a skip (same checkers) to `same`. */
+static void ExpandClass(uint64_t key, KeyList *lower, KeyList *same) {
+    int side = (int) (key >> (2 * gCells));
+    uint32_t blue = (uint32_t) (key & gFull), red = (uint32_t) (key >> gCells & gFull);
+    uint32_t own = (side == 0) ? blue : red, opponent = (side == 0) ? red : blue;
+    MOVE moves[4 * MAX_CELLS];
+    int count = LegalMoves(own, opponent, moves);
+    for (int i = 0; i < count; i++) {
+        uint32_t newOwn = own, newOpponent = opponent;
+        if (moves[i] != SkipMove()) {
+            int source = moves[i] >> 2;
+            Capture(own, opponent, source, Step(source, moves[i] & 0b11), &newOwn, &newOpponent);
+        }
+        uint64_t child = (side == 0) ? ClassKey(newOwn, newOpponent, 1, NULL)
+                                     : ClassKey(newOpponent, newOwn, 0, NULL);
+        if (KeyCheckers(child) < KeyCheckers(key)) {
+            KeyListPush(&lower[KeyCheckers(child)], child);
+        } else {
+            KeyListPush(same, child);
+        }
+    }
+}
+
+/**
+ * @brief Enumerate the symmetry classes reachable from the start, one layer of
+ * equal checker count at a time from the most checkers down.  A capture removes
+ * at least one checker, so a layer's children are in lower layers, except a
+ * skip's, which is the same board with the other side to move: those not
+ * reached otherwise join the layer (a skip back from them returns to it).
+ */
+static void EnumerateClassTable(void) {
+    KeyList pending[2 * MAX_CELLS + 1];
+    memset(pending, 0, sizeof(pending));
+    KeyList all = {NULL, 0, 0};
+    uint32_t blue, red;
+    StartBoard(&blue, &red);
+    uint64_t start = ClassKey(blue, red, 0, NULL);
+    for (int layer = KeyCheckers(start); layer >= 0; layer--) {
+        KeyList *keys = &pending[layer];
+        if (layer == KeyCheckers(start)) {
+            KeyListPush(keys, start);
+        }
+        KeyListSortUnique(keys);
+        KeyList same = {NULL, 0, 0}, extra = {NULL, 0, 0};
+        for (size_t i = 0; i < keys->count; i++) {
+            ExpandClass(keys->keys[i], pending, &same);
+        }
+        KeyListSortUnique(&same);
+        for (size_t i = 0; i < same.count; i++) {
+            if (!KeyListContains(keys, same.keys[i])) {
+                KeyListPush(&extra, same.keys[i]);
+            }
+        }
+        same.count = 0;
+        for (size_t i = 0; i < extra.count; i++) {
+            ExpandClass(extra.keys[i], pending, &same);
+        }
+        for (size_t i = 0; i < keys->count; i++) {
+            KeyListPush(&all, keys->keys[i]);
+        }
+        for (size_t i = 0; i < extra.count; i++) {
+            KeyListPush(&all, extra.keys[i]);
+        }
+        if (keys->keys != NULL) SafeFree(keys->keys);
+        if (same.keys != NULL) SafeFree(same.keys);
+        if (extra.keys != NULL) SafeFree(extra.keys);
+        *keys = (KeyList) {NULL, 0, 0};
+    }
+    KeyListSortUnique(&all);
+    gClass = all.keys;
+    gClassCount = all.count;
+}
+
 /**
  * @brief Make the position table of the current variant available: keep it
  * if it is already built, else load it from its cache file, else enumerate it
@@ -1183,7 +1451,11 @@ static void BuildPositionTable(void) {
     FreePositionTable();
     if (!LoadPositionTable()) {
         FreePositionTable();
-        EnumeratePositionTable();
+        if (gUseClasses) {
+            EnumerateClassTable();
+        } else {
+            EnumeratePositionTable();
+        }
         SavePositionTable();
     }
     gTableVariant = gVariant;
